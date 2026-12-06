@@ -40,6 +40,7 @@
 #include <strsafe.h>
 #endif
 
+#include "ptr_strconv.hpp"
 #include "fprintf_save.hpp"
 
 void testEquality(const char* expected, const char* format, ...) {
@@ -103,6 +104,17 @@ TEST(FormatTest, TestPointerZero) {
 
 TEST(FormatTest, TestPointerUpperCase) {
     testEquality("0x123A456789", "0x%" PRIXPTR, static_cast<uintptr_t>(0x123a456789ull));
+}
+
+void testEqualityMulti(uintptr_t value) {
+    auto convString = ptr_strconv(value);
+    testEquality(convString.c_str(), "%" PRIxPTR, value);
+}
+
+TEST(FormatTest, TestPointerString) {
+    testEqualityMulti(0);
+    testEqualityMulti(0x12f);
+    testEqualityMulti(0x123a456789);
 }
 
 TEST(FormatTest, TestMacrosUint64) {

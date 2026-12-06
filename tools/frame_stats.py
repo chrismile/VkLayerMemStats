@@ -41,6 +41,7 @@ def main():
     parser.add_argument('filename')
     parser.add_argument('--frame-idx', type=int, required=True)
     parser.add_argument('--show-image-stats', action='store_true', default=False)
+    parser.add_argument('--show-sync-stats', action='store_true', default=False)
     args = parser.parse_args()
 
     file_format_version = 0
@@ -61,6 +62,16 @@ def main():
     # GPU data (memory copies)
     copy_statistics = CopyStatistics()
 
+    begin_cmdbuf_map = dict()
+    submit_cmdbuf_map = dict()
+    wait_type_map = {
+        'wait_semaphore': 'semaphore',
+        'wait_fence': 'fence',
+        'wait_device_idle': 'device',
+        'wait_queue_idle': 'queue',
+    }
+
+    offset = 0
     with open(args.filename, 'r') as f:
         for line in f:
             entries = line.strip().split(',')
@@ -69,6 +80,7 @@ def main():
             timestamp = float(entries[1]) * 1e-9
             if entries[0] == 'version':
                 file_format_version = int(entries[2])
+                offset = 1 if file_format_version > 1 else 0  # Command buffer pointer was added in v2
             elif entries[0] == 'devinfo':
                 device_type = int(entries[2])
                 device_name = entries[3]
@@ -77,6 +89,7 @@ def main():
                 gpu_types_num_allocations.append(0)
                 gpu_types_allocated_memory.append(0)
                 curr_mem_gpu_types_flags.append(entries[4])
+                copy_statistics.add_mem_type(int(entries[4]))
             elif entries[0] == 'alloc':
                 if entries[2] == '0' and is_frame_current:
                     cpu_num_allocations += 1
@@ -108,8 +121,8 @@ def main():
             elif entries[0] == 'destroy_image':
                 copy_statistics.destroy_image(entries[2])
             elif entries[0] == 'update_buffer' and is_frame_current:
-                copy_size = float(entries[3])
-                buffer_dst_ptr = entries[4]
+                copy_size = float(entries[offset + 3])
+                buffer_dst_ptr = entries[offset + 4]
                 copy_statistics.add_update_buffer(copy_size, buffer_dst_ptr)
             elif entries[0] == 'copy_buffer' and is_frame_current:
                 if file_format_version == 0:
@@ -117,9 +130,9 @@ def main():
                     buffer_src_ptr = entries[3]
                     buffer_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    buffer_src_ptr = entries[4]
-                    buffer_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    buffer_src_ptr = entries[offset + 4]
+                    buffer_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_buffer(copy_size, buffer_src_ptr, buffer_dst_ptr)
             elif entries[0] == 'copy_image' and is_frame_current:
                 if file_format_version == 0:
@@ -127,9 +140,9 @@ def main():
                     image_src_ptr = entries[3]
                     image_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    image_src_ptr = entries[4]
-                    image_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    image_src_ptr = entries[offset + 4]
+                    image_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_image(copy_size, image_src_ptr, image_dst_ptr)
             elif entries[0] == 'copy_buffer_to_image' and is_frame_current:
                 if file_format_version == 0:
@@ -137,9 +150,9 @@ def main():
                     buffer_src_ptr = entries[3]
                     image_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    buffer_src_ptr = entries[4]
-                    image_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    buffer_src_ptr = entries[offset + 4]
+                    image_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_buffer_to_image(copy_size, buffer_src_ptr, image_dst_ptr)
             elif entries[0] == 'copy_image_to_buffer' and is_frame_current:
                 if file_format_version == 0:
@@ -147,11 +160,58 @@ def main():
                     image_src_ptr = entries[3]
                     buffer_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    image_src_ptr = entries[4]
-                    buffer_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    image_src_ptr = entries[offset + 4]
+                    buffer_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_image_to_buffer(copy_size, image_src_ptr, buffer_dst_ptr)
+            #elif entries[0] == 'host_copy_memory_to_image' and is_frame_current:
+            #    copy_size = float(entries[offset + 3])
+            #    buffer_src_ptr = entries[offset + 4]
+            #    image_dst_ptr = entries[offset + 5]
+            #    copy_statistics.add_copy_buffer_to_image(copy_size, buffer_src_ptr, image_dst_ptr)
+            #elif entries[0] == 'host_copy_image_to_memory' and is_frame_current:
+            #    copy_size = float(entries[offset + 3])
+            #    image_src_ptr = entries[offset + 4]
+            #    buffer_dst_ptr = entries[offset + 5]
+            #    copy_statistics.add_copy_image_to_buffer(copy_size, image_src_ptr, buffer_dst_ptr)
+            #elif entries[0] == 'host_copy_image_to_image' and is_frame_current:
+            #    copy_size = float(entries[offset + 3])
+            #    image_src_ptr = entries[offset + 4]
+            #    image_dst_ptr = entries[offset + 5]
+            #    copy_statistics.add_copy_image(copy_size, image_src_ptr, image_dst_ptr)
+            elif args.show_sync_stats and is_frame_current and entries[0] in wait_type_map:
+                wait_diff = int(entries[2]) - int(entries[1])
+                wait_type = wait_type_map[entries[0]]
+                print(f'Wait for {wait_type} took {wait_diff * 1e-3:.1f}us')
+            elif entries[0] == 'begin_command_buffer' and is_frame_current:
+                cmd_idx = int(entries[2])
+                begin_cmdbuf_map[cmd_idx] = entries
+            elif entries[0] == 'submit' and is_frame_current:
+                cmdbuf_ptr = entries[2]
+                if cmdbuf_ptr not in submit_cmdbuf_map:
+                    submit_cmdbuf_map[cmdbuf_ptr] = []
+                submit_cmdbuf_map[cmdbuf_ptr].append(entries)
+            elif args.show_sync_stats and entries[0] == 'profiler_event':
+                cmd_frame_idx = float(entries[7])
+                if cmd_frame_idx == args.frame_idx:
+                    event_name = entries[8]
+                    cmd_idx = int(entries[6])
+                    if event_name == 'command_buffer_submission':
+                        cmdbuf_device_execution_start_timestamp = int(entries[3])
+                        cmdbuf_begin_cmd = begin_cmdbuf_map[cmd_idx]
+                        cmdbuf_ptr = cmdbuf_begin_cmd[3]
+                        submit_cmdbuf_list = submit_cmdbuf_map[cmdbuf_ptr]
+                        submit_cmdbuf_cmd = None
+                        for submit_cmdbuf_cmd_candidate in submit_cmdbuf_list:
+                            if int(submit_cmdbuf_cmd_candidate[1]) > int(cmdbuf_begin_cmd[1]):
+                                submit_cmdbuf_cmd = submit_cmdbuf_cmd_candidate
+                                break
+                        submit_timestamp = int(submit_cmdbuf_cmd[1])
+                        submission_latency_cmd = cmdbuf_device_execution_start_timestamp - submit_timestamp
+                        print(f'Submission latency: {submission_latency_cmd * 1e-3}us')
 
+    if args.show_sync_stats:
+        print()
     print(f'Frame duration: {(frame_stop_timestamp - frame_start_timestamp) * 1e3}ms')
     print(f'#CPU allocations: {cpu_num_allocations}')
     print(f'Total CPU allocated memory: {to_mem_string(cpu_allocated_memory)}')

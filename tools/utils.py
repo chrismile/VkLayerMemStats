@@ -51,6 +51,7 @@ class CopySubStats:
 class CopyStatistics:
     def __init__(self):
         self.gpu_mem_ptr_to_type_map = {}
+        self.gpu_mem_type_flags = []
         self.gpu_buffer_ptr_to_alloc_ptr_map = {}
         self.gpu_image_ptr_to_alloc_ptr_map = {}
         self.device_to_device_copies = CopySubStats()
@@ -70,33 +71,42 @@ class CopyStatistics:
     def destroy_image(self, image_ptr):
         del self.gpu_image_ptr_to_alloc_ptr_map[image_ptr]
 
+    def add_mem_type(self, flags):
+        self.gpu_mem_type_flags.append(flags)
+
+    def _buffer_mem_flags(self, buffer_ptr):
+        return self.gpu_mem_type_flags[self.gpu_mem_ptr_to_type_map[self.gpu_buffer_ptr_to_alloc_ptr_map[buffer_ptr]]]
+
+    def _image_mem_flags(self, image_ptr):
+        return self.gpu_mem_type_flags[self.gpu_mem_ptr_to_type_map[self.gpu_image_ptr_to_alloc_ptr_map[image_ptr]]]
+
     def add_update_buffer(self, copy_size, buffer_dst_ptr):
-        mem_type_dst = self.gpu_mem_ptr_to_type_map[self.gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr]]
-        self.add_memcpy(copy_size, MemoryProperty.HOST_VISIBLE_BIT, mem_type_dst, True, True)
+        flags_dst = self._buffer_mem_flags(buffer_dst_ptr)
+        self.add_memcpy(copy_size, MemoryProperty.HOST_VISIBLE_BIT, flags_dst, True, True)
 
     def add_copy_buffer(self, copy_size, buffer_src_ptr, buffer_dst_ptr):
-        mem_type_src = self.gpu_mem_ptr_to_type_map[self.gpu_buffer_ptr_to_alloc_ptr_map[buffer_src_ptr]]
-        mem_type_dst = self.gpu_mem_ptr_to_type_map[self.gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr]]
-        self.add_memcpy(copy_size, mem_type_src, mem_type_dst, True, True)
+        flags_src = self._buffer_mem_flags(buffer_src_ptr)
+        flags_dst = self._buffer_mem_flags(buffer_dst_ptr)
+        self.add_memcpy(copy_size, flags_src, flags_dst, True, True)
 
     def add_copy_image(self, copy_size, image_src_ptr, image_dst_ptr):
-        mem_type_src = self.gpu_mem_ptr_to_type_map[self.gpu_image_ptr_to_alloc_ptr_map[image_src_ptr]]
-        mem_type_dst = self.gpu_mem_ptr_to_type_map[self.gpu_image_ptr_to_alloc_ptr_map[image_dst_ptr]]
-        self.add_memcpy(copy_size, mem_type_src, mem_type_dst, True, False)
+        flags_src = self._image_mem_flags(image_src_ptr)
+        flags_dst = self._image_mem_flags(image_dst_ptr)
+        self.add_memcpy(copy_size, flags_src, flags_dst, False, False)
 
     def add_copy_buffer_to_image(self, copy_size, buffer_src_ptr, image_dst_ptr):
-        mem_type_src = self.gpu_mem_ptr_to_type_map[self.gpu_buffer_ptr_to_alloc_ptr_map[buffer_src_ptr]]
-        mem_type_dst = self.gpu_mem_ptr_to_type_map[self.gpu_image_ptr_to_alloc_ptr_map[image_dst_ptr]]
-        self.add_memcpy(copy_size, mem_type_src, mem_type_dst, True, False)
+        flags_src = self._buffer_mem_flags(buffer_src_ptr)
+        flags_dst = self._image_mem_flags(image_dst_ptr)
+        self.add_memcpy(copy_size, flags_src, flags_dst, True, False)
 
     def add_copy_image_to_buffer(self, copy_size, image_src_ptr, buffer_dst_ptr):
-        mem_type_src = self.gpu_mem_ptr_to_type_map[self.gpu_image_ptr_to_alloc_ptr_map[image_src_ptr]]
-        mem_type_dst = self.gpu_mem_ptr_to_type_map[self.gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr]]
-        self.add_memcpy(copy_size, mem_type_src, mem_type_dst, False, True)
+        flags_src = self._image_mem_flags(image_src_ptr)
+        flags_dst = self._buffer_mem_flags(buffer_dst_ptr)
+        self.add_memcpy(copy_size, flags_src, flags_dst, False, True)
 
-    def add_memcpy(self, copy_size, mem_type_src, mem_type_dst, src_is_buffer, dst_is_buffer):
-        is_src_host_visible = (mem_type_src & MemoryProperty.HOST_VISIBLE_BIT) != 0
-        is_dst_host_visible = (mem_type_dst & MemoryProperty.HOST_VISIBLE_BIT) != 0
+    def add_memcpy(self, copy_size, mem_flags_src, mem_flags_dst, src_is_buffer, dst_is_buffer):
+        is_src_host_visible = (mem_flags_src & MemoryProperty.HOST_VISIBLE_BIT) != 0
+        is_dst_host_visible = (mem_flags_dst & MemoryProperty.HOST_VISIBLE_BIT) != 0
         if not is_src_host_visible and not is_dst_host_visible:
             self.device_to_device_copies.add_copy(copy_size, src_is_buffer, dst_is_buffer)
         elif is_src_host_visible and not is_dst_host_visible:

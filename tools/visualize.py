@@ -110,9 +110,12 @@ def main():
     gpu_host_to_device_copy_sizes = []
     gpu_device_to_host_copy_timestamps = []
     gpu_device_to_host_copy_sizes = []
-    def add_memcpy(copy_size, mem_type_src, mem_type_dst):
-        is_src_host_visible = (mem_type_src & MemoryProperty.HOST_VISIBLE_BIT) != 0
-        is_dst_host_visible = (mem_type_dst & MemoryProperty.HOST_VISIBLE_BIT) != 0
+    def mem_flags(alloc_ptr):
+        return int(curr_mem_gpu_types_flags[gpu_mem_ptr_to_type_map[alloc_ptr]])
+
+    def add_memcpy(copy_size, mem_flags_src, mem_flags_dst):
+        is_src_host_visible = (mem_flags_src & MemoryProperty.HOST_VISIBLE_BIT) != 0
+        is_dst_host_visible = (mem_flags_dst & MemoryProperty.HOST_VISIBLE_BIT) != 0
         if not is_src_host_visible and not is_dst_host_visible:
             gpu_device_to_device_copy_timestamps.append(timestamp)
             gpu_device_to_device_copy_sizes.append(copy_size)
@@ -123,6 +126,7 @@ def main():
             gpu_device_to_host_copy_timestamps.append(timestamp)
             gpu_device_to_host_copy_sizes.append(copy_size)
 
+    offset = 0
     with open(args.filename, 'r') as f:
         for line in f:
             entries = line.strip().split(',')
@@ -131,6 +135,7 @@ def main():
             timestamp = float(entries[1]) * 1e-9
             if entries[0] == 'version':
                 file_format_version = int(entries[2])
+                offset = 1 if file_format_version > 1 else 0  # Command buffer pointer was added in v2
             elif entries[0] == 'devinfo':
                 device_type = int(entries[2])
                 device_name = entries[3]
@@ -193,9 +198,9 @@ def main():
             elif entries[0] == 'destroy_image':
                 del gpu_image_ptr_to_alloc_ptr_map[entries[2]]
             elif entries[0] == 'update_buffer':
-                copy_size = float(entries[3])
-                buffer_dst_ptr = entries[4]
-                mem_type_dst = gpu_mem_ptr_to_type_map[gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr]]
+                copy_size = float(entries[offset + 3])
+                buffer_dst_ptr = entries[offset + 4]
+                mem_type_dst = mem_flags(gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr])
                 add_memcpy(copy_size, MemoryProperty.HOST_VISIBLE_BIT, mem_type_dst)
             elif entries[0] == 'copy_buffer':
                 if file_format_version == 0:
@@ -203,11 +208,11 @@ def main():
                     buffer_src_ptr = entries[3]
                     buffer_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    buffer_src_ptr = entries[4]
-                    buffer_dst_ptr = entries[5]
-                mem_type_src = gpu_mem_ptr_to_type_map[gpu_buffer_ptr_to_alloc_ptr_map[buffer_src_ptr]]
-                mem_type_dst = gpu_mem_ptr_to_type_map[gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr]]
+                    copy_size = float(entries[offset + 3])
+                    buffer_src_ptr = entries[offset + 4]
+                    buffer_dst_ptr = entries[offset + 5]
+                mem_type_src = mem_flags(gpu_buffer_ptr_to_alloc_ptr_map[buffer_src_ptr])
+                mem_type_dst = mem_flags(gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr])
                 add_memcpy(copy_size, mem_type_src, mem_type_dst)
             elif entries[0] == 'copy_buffer_to_image':
                 if file_format_version == 0:
@@ -215,11 +220,11 @@ def main():
                     buffer_src_ptr = entries[3]
                     image_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    buffer_src_ptr = entries[4]
-                    image_dst_ptr = entries[5]
-                mem_type_src = gpu_mem_ptr_to_type_map[gpu_buffer_ptr_to_alloc_ptr_map[buffer_src_ptr]]
-                mem_type_dst = gpu_mem_ptr_to_type_map[gpu_image_ptr_to_alloc_ptr_map[image_dst_ptr]]
+                    copy_size = float(entries[offset + 3])
+                    buffer_src_ptr = entries[offset + 4]
+                    image_dst_ptr = entries[offset + 5]
+                mem_type_src = mem_flags(gpu_buffer_ptr_to_alloc_ptr_map[buffer_src_ptr])
+                mem_type_dst = mem_flags(gpu_image_ptr_to_alloc_ptr_map[image_dst_ptr])
                 add_memcpy(copy_size, mem_type_src, mem_type_dst)
             elif entries[0] == 'copy_image_to_buffer':
                 if file_format_version == 0:
@@ -227,11 +232,11 @@ def main():
                     image_src_ptr = entries[3]
                     buffer_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    image_src_ptr = entries[4]
-                    buffer_dst_ptr = entries[5]
-                mem_type_src = gpu_mem_ptr_to_type_map[gpu_image_ptr_to_alloc_ptr_map[image_src_ptr]]
-                mem_type_dst = gpu_mem_ptr_to_type_map[gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr]]
+                    copy_size = float(entries[offset + 3])
+                    image_src_ptr = entries[offset + 4]
+                    buffer_dst_ptr = entries[offset + 5]
+                mem_type_src = mem_flags(gpu_image_ptr_to_alloc_ptr_map[image_src_ptr])
+                mem_type_dst = mem_flags(gpu_buffer_ptr_to_alloc_ptr_map[buffer_dst_ptr])
                 add_memcpy(copy_size, mem_type_src, mem_type_dst)
 
     mem_type_names = []

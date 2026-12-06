@@ -58,6 +58,7 @@ def main():
     # GPU data (memory copies)
     copy_statistics = CopyStatistics()
 
+    offset = 0
     max_timestamp = 0.0
     with open(args.filename, 'r') as f:
         for line in f:
@@ -67,11 +68,13 @@ def main():
             max_timestamp = float(entries[1]) * 1e-9
             if entries[0] == 'version':
                 file_format_version = int(entries[2])
+                offset = 1 if file_format_version > 1 else 0  # Command buffer pointer was added in v2
             elif entries[0] == 'memtype':
                 num_gpu_mem_types += 1
                 gpu_types_num_allocations.append(0)
                 gpu_types_allocated_memory.append(0)
                 curr_mem_gpu_types_flags.append(entries[4])
+                copy_statistics.add_mem_type(int(entries[4]))
             elif entries[0] == 'alloc':
                 if entries[2] == '0':
                     cpu_num_allocations += 1
@@ -107,9 +110,9 @@ def main():
                     buffer_src_ptr = entries[3]
                     buffer_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    buffer_src_ptr = entries[4]
-                    buffer_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    buffer_src_ptr = entries[offset + 4]
+                    buffer_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_buffer(copy_size, buffer_src_ptr, buffer_dst_ptr)
             elif entries[0] == 'copy_image':
                 if file_format_version == 0:
@@ -117,9 +120,9 @@ def main():
                     image_src_ptr = entries[3]
                     image_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    image_src_ptr = entries[4]
-                    image_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    image_src_ptr = entries[offset + 4]
+                    image_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_image(copy_size, image_src_ptr, image_dst_ptr)
             elif entries[0] == 'copy_buffer_to_image':
                 if file_format_version == 0:
@@ -127,9 +130,9 @@ def main():
                     buffer_src_ptr = entries[3]
                     image_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    buffer_src_ptr = entries[4]
-                    image_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    buffer_src_ptr = entries[offset + 4]
+                    image_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_buffer_to_image(copy_size, buffer_src_ptr, image_dst_ptr)
             elif entries[0] == 'copy_image_to_buffer':
                 if file_format_version == 0:
@@ -137,9 +140,9 @@ def main():
                     image_src_ptr = entries[3]
                     buffer_dst_ptr = entries[4]
                 else:
-                    copy_size = float(entries[3])
-                    image_src_ptr = entries[4]
-                    buffer_dst_ptr = entries[5]
+                    copy_size = float(entries[offset + 3])
+                    image_src_ptr = entries[offset + 4]
+                    buffer_dst_ptr = entries[offset + 5]
                 copy_statistics.add_copy_image_to_buffer(copy_size, image_src_ptr, buffer_dst_ptr)
 
     print(f'Total duration: {max_timestamp}s')

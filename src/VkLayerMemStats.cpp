@@ -50,7 +50,7 @@
 #include <vulkan/layer/vk_layer_settings.h>
 #include <vulkan/layer/vk_layer_settings.hpp>
 
-#define FILE_FORMAT_VERSION_NUMBER 1
+#define FILE_FORMAT_VERSION_NUMBER 2
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -101,6 +101,8 @@ struct MemStatsLayerSettingsDevice {
     bool useProfiler = false;
     bool useMeshShaderEXT = false;
     bool useRayTracingPipelineKHR = false;
+    bool useQueueSubmit2 = false;
+    bool useQueueSubmit2KHR = false;
 };
 
 // Instance and device dispatch tables and settings.
@@ -236,6 +238,7 @@ enum class AllocType {
     CPU = 0, GPU = 1
 };
 
+#include "ptr_strconv.hpp"
 #include "fprintf_save.hpp"
 
 #if !defined(_WIN32) && defined(HOOK_MALLOC)
@@ -411,7 +414,8 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateInstance(
         if (MemStatsLayer_refcount == 0) {
 #ifdef _WIN32
             if (fopen_s(&MemStatsLayer_outFile, "memstats.csv", "w") != 0) {
-                throw std::runtime_error("File memstats.csv could not be opened for writing.");
+                std::cout << "File memstats.csv could not be opened for writing." << std::endl;
+                exit(1);
             }
 #else
             MemStatsLayer_outFile = fopen("memstats.csv", "w");
@@ -606,10 +610,21 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateDevice(
         dispatchTable.CmdTraceRaysIndirectKHR = (PFN_vkCmdTraceRaysIndirectKHR)pGetDeviceProcAddr(*pDevice, "vkCmdTraceRaysIndirectKHR");
     }
     dispatchTable.QueueSubmit = (PFN_vkQueueSubmit)pGetDeviceProcAddr(*pDevice, "vkQueueSubmit");
+    dispatchTable.QueueSubmit2 = (PFN_vkQueueSubmit2)pGetDeviceProcAddr(*pDevice, "vkQueueSubmit2");
+    dispatchTable.QueueSubmit2KHR = (PFN_vkQueueSubmit2KHR)pGetDeviceProcAddr(*pDevice, "vkQueueSubmit2KHR");
+    dispatchTable.AllocateCommandBuffers = (PFN_vkAllocateCommandBuffers)pGetDeviceProcAddr(*pDevice, "vkAllocateCommandBuffers");
+    dispatchTable.FreeCommandBuffers = (PFN_vkFreeCommandBuffers)pGetDeviceProcAddr(*pDevice, "vkFreeCommandBuffers");
+    dispatchTable.ResetCommandBuffer = (PFN_vkResetCommandBuffer)pGetDeviceProcAddr(*pDevice, "vkResetCommandBuffer");
+    dispatchTable.ResetCommandPool = (PFN_vkResetCommandPool)pGetDeviceProcAddr(*pDevice, "vkResetCommandPool");
+    dispatchTable.DestroyCommandPool = (PFN_vkDestroyCommandPool)pGetDeviceProcAddr(*pDevice, "vkDestroyCommandPool");
+    dispatchTable.GetFenceStatus = (PFN_vkGetFenceStatus)pGetDeviceProcAddr(*pDevice, "vkGetFenceStatus");
+    dispatchTable.GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)pGetDeviceProcAddr(*pDevice, "vkGetSemaphoreCounterValue");
+    dispatchTable.GetSemaphoreCounterValueKHR = (PFN_vkGetSemaphoreCounterValueKHR)pGetDeviceProcAddr(*pDevice, "vkGetSemaphoreCounterValueKHR");
     dispatchTable.AcquireNextImageKHR = (PFN_vkAcquireNextImageKHR)pGetDeviceProcAddr(*pDevice, "vkAcquireNextImageKHR");
     dispatchTable.QueuePresentKHR = (PFN_vkQueuePresentKHR)pGetDeviceProcAddr(*pDevice, "vkQueuePresentKHR");
     dispatchTable.WaitForFences = (PFN_vkWaitForFences)pGetDeviceProcAddr(*pDevice, "vkWaitForFences");
     dispatchTable.WaitSemaphores = (PFN_vkWaitSemaphores)pGetDeviceProcAddr(*pDevice, "vkWaitSemaphores");
+    dispatchTable.WaitSemaphoresKHR = (PFN_vkWaitSemaphoresKHR)pGetDeviceProcAddr(*pDevice, "vkWaitSemaphoresKHR");
     dispatchTable.DeviceWaitIdle = (PFN_vkDeviceWaitIdle)pGetDeviceProcAddr(*pDevice, "vkDeviceWaitIdle");
     dispatchTable.QueueWaitIdle = (PFN_vkQueueWaitIdle)pGetDeviceProcAddr(*pDevice, "vkQueueWaitIdle");
 
@@ -688,8 +703,10 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateDevice(
         deviceDispatchTables[getDispatchKey(*pDevice)] = dispatchTable;
         MemStatsLayerSettingsDevice settings{};
         settings.useProfiler = useProfiler;
-        settings.useMeshShaderEXT = hasMeshShaderEXT && hasMeshShaderEXT;
+        settings.useMeshShaderEXT = hasMeshShaderEXT && hasRequestedMeshShaderEXT;
         settings.useRayTracingPipelineKHR = hasRayTracingPipelineKHR && hasRequestedRayTracingPipelineKHR;
+        settings.useQueueSubmit2 = dispatchTable.QueueSubmit2 != nullptr;
+        settings.useQueueSubmit2KHR = dispatchTable.QueueSubmit2KHR != nullptr;
         deviceLayerSettings[getDispatchKey(*pDevice)] = settings;
         auto* profiler = new MemStatsLayer_Profiler;
         profiler->device = *pDevice;
@@ -1011,6 +1028,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdBindPipeline(
 }
 
 
+static void retireCommandBufferSubmitData(void* dispatchKey, VkCommandBuffer commandBuffer);
+
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_BeginCommandBuffer(
         VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
     scoped_lock l(globalMutex);
@@ -1018,8 +1037,13 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_BeginCommandBuffer(
     const auto& settings = deviceLayerSettings[getDispatchKey(commandBuffer)];
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "begin_command_buffer,%" PRIu64 ",%" PRIu64 "\n",
-            getTimeStamp(), profiler->commandIndex++);
+            MemStatsLayer_outFile, "begin_command_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer));
+
+    // Data from a previous recording may still be in flight if its completion was never observed or it was never submitted.
+    if (settings.useProfiler) {
+        retireCommandBufferSubmitData(getDispatchKey(commandBuffer), commandBuffer);
+    }
 
     VkResult res = deviceDispatchTables[getDispatchKey(commandBuffer)].BeginCommandBuffer(commandBuffer, pBeginInfo);
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
@@ -1042,8 +1066,8 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_EndCommandBuffer(Vk
     const auto& settings = deviceLayerSettings[getDispatchKey(commandBuffer)];
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "end_command_buffer,%" PRIu64 ",%" PRIu64 "\n",
-            getTimeStamp(), profiler->commandIndex++);
+            MemStatsLayer_outFile, "end_command_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer));
 
     if (settings.useProfiler) {
         auto submitData = profiler->findSubmitInFlight(commandBuffer);
@@ -1057,6 +1081,83 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_EndCommandBuffer(Vk
     return deviceDispatchTables[getDispatchKey(commandBuffer)].EndCommandBuffer(commandBuffer);
 }
 
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_AllocateCommandBuffers(
+        VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers) {
+    scoped_lock l(globalMutex);
+
+    void* dispatchKey = getDispatchKey(device);
+    VkResult res = deviceDispatchTables[dispatchKey].AllocateCommandBuffers(device, pAllocateInfo, pCommandBuffers);
+    if (res == VK_SUCCESS && deviceLayerSettings[dispatchKey].useProfiler) {
+        auto& commandBuffers = profilerMap[dispatchKey]->commandPoolBuffers[pAllocateInfo->commandPool];
+        commandBuffers.insert(pCommandBuffers, pCommandBuffers + pAllocateInfo->commandBufferCount);
+    }
+    return res;
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_FreeCommandBuffers(
+        VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount,
+        const VkCommandBuffer* pCommandBuffers) {
+    scoped_lock l(globalMutex);
+
+    void* dispatchKey = getDispatchKey(device);
+    if (deviceLayerSettings[dispatchKey].useProfiler) {
+        auto& commandBuffers = profilerMap[dispatchKey]->commandPoolBuffers[commandPool];
+        for (uint32_t cmdBufIdx = 0; cmdBufIdx < commandBufferCount; cmdBufIdx++) {
+            if (pCommandBuffers[cmdBufIdx] != VK_NULL_HANDLE) {
+                retireCommandBufferSubmitData(dispatchKey, pCommandBuffers[cmdBufIdx]);
+                commandBuffers.erase(pCommandBuffers[cmdBufIdx]);
+            }
+        }
+    }
+    deviceDispatchTables[dispatchKey].FreeCommandBuffers(device, commandPool, commandBufferCount, pCommandBuffers);
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_ResetCommandBuffer(
+        VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags) {
+    scoped_lock l(globalMutex);
+
+    void* dispatchKey = getDispatchKey(commandBuffer);
+    if (deviceLayerSettings[dispatchKey].useProfiler) {
+        retireCommandBufferSubmitData(dispatchKey, commandBuffer);
+    }
+    return deviceDispatchTables[dispatchKey].ResetCommandBuffer(commandBuffer, flags);
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_ResetCommandPool(
+        VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags) {
+    scoped_lock l(globalMutex);
+
+    void* dispatchKey = getDispatchKey(device);
+    if (deviceLayerSettings[dispatchKey].useProfiler) {
+        auto* profiler = profilerMap[dispatchKey];
+        auto it = profiler->commandPoolBuffers.find(commandPool);
+        if (it != profiler->commandPoolBuffers.end()) {
+            for (VkCommandBuffer commandBuffer : it->second) {
+                retireCommandBufferSubmitData(dispatchKey, commandBuffer);
+            }
+        }
+    }
+    return deviceDispatchTables[dispatchKey].ResetCommandPool(device, commandPool, flags);
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_DestroyCommandPool(
+        VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator) {
+    scoped_lock l(globalMutex);
+
+    void* dispatchKey = getDispatchKey(device);
+    if (deviceLayerSettings[dispatchKey].useProfiler) {
+        auto* profiler = profilerMap[dispatchKey];
+        auto it = profiler->commandPoolBuffers.find(commandPool);
+        if (it != profiler->commandPoolBuffers.end()) {
+            for (VkCommandBuffer commandBuffer : it->second) {
+                retireCommandBufferSubmitData(dispatchKey, commandBuffer);
+            }
+            profiler->commandPoolBuffers.erase(it);
+        }
+    }
+    deviceDispatchTables[dispatchKey].DestroyCommandPool(device, commandPool, pAllocator);
+}
+
 
 VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdUpdateBuffer(
         VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize dataSize,
@@ -1066,8 +1167,9 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdUpdateBuffer(
     uint64_t copySize = dataSize;
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "update_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize, reinterpret_cast<uintptr_t>(dstBuffer));
+            MemStatsLayer_outFile, "update_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer),
+            copySize, reinterpret_cast<uintptr_t>(dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_UPDATE_BUFFER);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdUpdateBuffer(
@@ -1085,8 +1187,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyBuffer(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(srcBuffer), reinterpret_cast<uintptr_t>(dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_BUFFER);
@@ -1105,8 +1207,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImage(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(srcImage), reinterpret_cast<uintptr_t>(dstImage));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE);
@@ -1125,8 +1227,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyBufferToImage(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_buffer_to_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_buffer_to_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(srcBuffer), reinterpret_cast<uintptr_t>(dstImage));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_BUFFER_TO_IMAGE);
@@ -1145,8 +1247,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImageToBuffer(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image_to_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image_to_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(srcImage), reinterpret_cast<uintptr_t>(dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE_TO_BUFFER);
@@ -1166,8 +1268,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyBuffer2(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyBufferInfo->srcBuffer), reinterpret_cast<uintptr_t>(pCopyBufferInfo->dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_BUFFER);
@@ -1185,8 +1287,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyBuffer2KHR(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyBufferInfo->srcBuffer), reinterpret_cast<uintptr_t>(pCopyBufferInfo->dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_BUFFER);
@@ -1204,8 +1306,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImage2(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyImageInfo->srcImage), reinterpret_cast<uintptr_t>(pCopyImageInfo->dstImage));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE);
@@ -1223,8 +1325,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImage2KHR(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyImageInfo->srcImage), reinterpret_cast<uintptr_t>(pCopyImageInfo->dstImage));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE);
@@ -1242,8 +1344,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyBufferToImage2(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_buffer_to_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_buffer_to_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyBufferToImageInfo->srcBuffer), reinterpret_cast<uintptr_t>(pCopyBufferToImageInfo->dstImage));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_BUFFER_TO_IMAGE);
@@ -1261,8 +1363,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyBufferToImage2KH
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_buffer_to_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_buffer_to_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyBufferToImageInfo->srcBuffer), reinterpret_cast<uintptr_t>(pCopyBufferToImageInfo->dstImage));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_BUFFER_TO_IMAGE);
@@ -1280,8 +1382,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImageToBuffer2(
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image_to_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image_to_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyImageToBufferInfo->srcImage), reinterpret_cast<uintptr_t>(pCopyImageToBufferInfo->dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE_TO_BUFFER);
@@ -1299,8 +1401,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImageToBuffer2KH
     }
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image_to_buffer,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image_to_buffer,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyImageToBufferInfo->srcImage), reinterpret_cast<uintptr_t>(pCopyImageToBufferInfo->dstBuffer));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE_TO_BUFFER);
@@ -1321,8 +1423,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyMemoryKHR(
     VkDeviceAddress dstAddr = pCopyMemoryInfo->regionCount == 1 ? pCopyMemoryInfo->pRegions[0].dstRange.address : 0;
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_memory,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize, srcAddr, dstAddr);
+            MemStatsLayer_outFile, "copy_memory,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize, srcAddr, dstAddr);
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_MEMORY);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdCopyMemoryKHR(commandBuffer, pCopyMemoryInfo);
@@ -1340,8 +1442,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyMemoryToImageKHR
     VkDeviceAddress srcAddr = pCopyMemoryInfo->regionCount == 1 ? pCopyMemoryInfo->pRegions[0].addressRange.address : 0;
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_memory_to_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_memory_to_image,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             srcAddr, reinterpret_cast<uintptr_t>(pCopyMemoryInfo->image));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_MEMORY_TO_IMAGE);
@@ -1360,8 +1462,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdCopyImageToMemoryKHR
     VkDeviceAddress dstAddr = pCopyMemoryInfo->regionCount == 1 ? pCopyMemoryInfo->pRegions[0].addressRange.address : 0;
     auto* profiler = profilerMap[getDispatchKey(commandBuffer)];
     fprintf_wrapper(
-            MemStatsLayer_outFile, "copy_image_to_memory,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, copySize,
+            MemStatsLayer_outFile, "copy_image_to_memory,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), copySize,
             reinterpret_cast<uintptr_t>(pCopyMemoryInfo->image), dstAddr);
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_COPY_IMAGE_TO_MEMORY);
@@ -1417,7 +1519,7 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CopyImageToMemory(
         const auto& region = pCopyImageToMemoryInfo->pRegions[i];
         uint64_t copySize = region.imageExtent.width * region.imageExtent.height * region.imageExtent.depth;
         fprintf_wrapper(
-                MemStatsLayer_outFile, "host_copy_memory_to_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+                MemStatsLayer_outFile, "host_copy_image_to_memory,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
                 timeStampBefore, timeStampAfter, copySize,
                 reinterpret_cast<uintptr_t>(pCopyImageToMemoryInfo->srcImage), reinterpret_cast<uintptr_t>(region.pHostPointer));
     }
@@ -1435,7 +1537,7 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CopyImageToMemoryEXT(
         const auto& region = pCopyImageToMemoryInfo->pRegions[i];
         uint64_t copySize = region.imageExtent.width * region.imageExtent.height * region.imageExtent.depth;
         fprintf_wrapper(
-                MemStatsLayer_outFile, "host_copy_memory_to_image,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+                MemStatsLayer_outFile, "host_copy_image_to_memory,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
                 timeStampBefore, timeStampAfter, copySize,
                 reinterpret_cast<uintptr_t>(pCopyImageToMemoryInfo->srcImage), reinterpret_cast<uintptr_t>(region.pHostPointer));
     }
@@ -1486,8 +1588,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDispatch(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "dispatch,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "dispatch,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DISPATCH);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDispatch(
@@ -1502,8 +1604,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDispatchIndirect(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "dispatch_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "dispatch_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DISPATCH_INDIRECT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDispatchIndirect(commandBuffer, buffer, offset);
@@ -1518,8 +1620,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDraw(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDraw(
@@ -1534,8 +1636,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawIndirect(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_INDIRECT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawIndirect(
@@ -1551,8 +1653,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawIndirectCount(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_indirect_count,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_indirect_count,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_INDIRECT_COUNT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawIndirectCount(
@@ -1568,8 +1670,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawIndexed(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_indexed,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_indexed,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_INDEXED);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawIndexed(
@@ -1584,8 +1686,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawIndexedIndirect(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_indexed_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_indexed_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_INDEXED_INDIRECT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawIndexedIndirect(
@@ -1601,8 +1703,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawIndexedIndirectC
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_indexed_indirect_count,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_indexed_indirect_count,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_INDEXED_INDIRECT_COUNT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawIndexedIndirectCount(
@@ -1617,8 +1719,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawMeshTasksEXT(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_mesh_tasks,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_mesh_tasks,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_MESH_TASKS);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawMeshTasksEXT(
@@ -1633,8 +1735,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawMeshTasksIndirec
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_mesh_tasks_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_mesh_tasks_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_MESH_TASKS_INDIRECT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawMeshTasksIndirectEXT(
@@ -1650,8 +1752,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdDrawMeshTasksIndirec
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "draw_mesh_tasks_indirect_count,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "draw_mesh_tasks_indirect_count,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_DRAW_MESH_TASKS_INDIRECT_COUNT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdDrawMeshTasksIndirectCountEXT(
@@ -1670,8 +1772,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdTraceRaysKHR(
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "trace_rays,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "trace_rays,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_TRACE_RAYS);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdTraceRaysKHR(
@@ -1691,8 +1793,8 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdTraceRaysIndirectKHR
     auto* shaderUtil = shaderUtilMap[getDispatchKey(commandBuffer)];
     VkPipeline boundPipeline = shaderUtil->getBoundPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
     fprintf_wrapper(
-            MemStatsLayer_outFile, "trace_rays_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
-            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(boundPipeline));
+            MemStatsLayer_outFile, "trace_rays_indirect,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR "\n",
+            getTimeStamp(), profiler->commandIndex++, reinterpret_cast<uintptr_t>(commandBuffer), reinterpret_cast<uintptr_t>(boundPipeline));
 
     PROFILER_CREATE_QUERY(commandBuffer, MemStatsLayerQueryType::CMD_TRACE_RAYS_INDIRECT);
     deviceDispatchTables[getDispatchKey(commandBuffer)].CmdTraceRaysIndirectKHR(
@@ -1700,6 +1802,56 @@ VK_LAYER_EXPORT VKAPI_ATTR void VKAPI_CALL MemStatsLayer_CmdTraceRaysIndirectKHR
             pCallableShaderBindingTable, indirectDeviceAddress);
 }
 
+
+static std::string semaphoresToString(
+        const std::vector<VkSemaphore>& semaphores, const std::vector<uint64_t>& semaphoreValues) {
+    std::string data = "{";
+    for (size_t semIdx = 0; semIdx < semaphores.size(); semIdx++) {
+        data += "0x";
+        data += ptr_strconv(reinterpret_cast<uintptr_t>(semaphores[semIdx]));
+        if (!semaphoreValues.empty()) {
+            data += '/';
+            data += std::to_string(semaphoreValues[semIdx]);
+        }
+        if (semIdx + 1 < semaphores.size()) {
+            data += ';';
+        }
+    }
+    data += '}';
+    return data;
+}
+
+static void onCommandBufferSubmitted(
+        MemStatsLayer_Profiler* profiler, VkQueue queue, VkFence fence, VkCommandBuffer commandBuffer,
+        uint64_t timestamp,
+        const std::vector<VkSemaphore>& waitSemaphores, const std::vector<uint64_t>& waitSemaphoreValues,
+        const std::vector<VkSemaphore>& signalSemaphores, const std::vector<uint64_t>& signalSemaphoreValues) {
+    auto* submitData = profiler->findSubmitInFlight(commandBuffer);
+    if (!submitData) {
+        return;
+    }
+    submitData->submitted = true;
+    submitData->submitIndex = profiler->nextSubmitIndex++;
+    submitData->submitTimestamp = timestamp;
+    submitData->queue = queue;
+    submitData->fence = fence;
+    submitData->waitSemaphores = waitSemaphores;
+    submitData->waitSemaphoreValues = waitSemaphoreValues;
+    submitData->signalSemaphores = signalSemaphores;
+    submitData->signalSemaphoreValues = signalSemaphoreValues;
+
+    std::string waitSemaphoresData = semaphoresToString(waitSemaphores, waitSemaphoreValues);
+    std::string signalSemaphoresData = semaphoresToString(signalSemaphores, signalSemaphoreValues);
+
+    // Binary semaphores without explicit values are treated as being signaled with value 1.
+    submitData->signalSemaphoreValues.resize(signalSemaphores.size(), 1);
+    submitData->waitSemaphoreValues.resize(waitSemaphores.size(), 1);
+
+    fprintf_wrapper(
+            MemStatsLayer_outFile, "submit,%" PRIu64 ",0x%" PRIxPTR ",0x%" PRIxPTR ",%s,%s\n",
+            timestamp, reinterpret_cast<uintptr_t>(commandBuffer),
+            reinterpret_cast<uintptr_t>(fence), waitSemaphoresData.c_str(), signalSemaphoresData.c_str());
+}
 
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueueSubmit(
         VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
@@ -1714,49 +1866,101 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueueSubmit(
     auto* profiler = profilerMap[getDispatchKey(queue)];
 
     auto timestamp = getTimeStamp();
-    fprintf_wrapper(MemStatsLayer_outFile, "submit,%" PRIu64 "\n", timestamp);
-
     if (settings.useProfiler) {
         for (uint32_t submitIdx = 0; submitIdx < submitCount; submitIdx++) {
-            for (uint32_t cmdBufIdx = 0; cmdBufIdx < pSubmits[submitIdx].commandBufferCount; cmdBufIdx++) {
-                auto submitData = profiler->findSubmitInFlight(pSubmits[submitIdx].pCommandBuffers[cmdBufIdx]);
-                if (submitData) {
-                    submitData->submitted = true;
-                    submitData->submitTimestamp = timestamp;
-                    submitData->queue = queue;
-                    submitData->fence = fence;
-                    submitData->signalSemaphores.resize(pSubmits[submitIdx].signalSemaphoreCount);
-                    for (uint32_t signalSemIdx = 0; signalSemIdx < pSubmits[submitIdx].signalSemaphoreCount; signalSemIdx++) {
-                        submitData->signalSemaphores[signalSemIdx] = pSubmits[submitIdx].pSignalSemaphores[signalSemIdx];
-                    }
-                    submitData->waitSemaphores.resize(pSubmits[submitIdx].waitSemaphoreCount);
-                    for (uint32_t waitSemIdx = 0; waitSemIdx < pSubmits[submitIdx].waitSemaphoreCount; waitSemIdx++) {
-                        submitData->waitSemaphores[waitSemIdx] = pSubmits[submitIdx].pWaitSemaphores[waitSemIdx];
-                    }
-                    auto* pNext = pSubmits[submitIdx].pNext;
-                    while (pNext) {
-                        auto* baseStructurePtr = reinterpret_cast<const VkBaseInStructure*>(pNext);
-                        if (baseStructurePtr->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
-                            auto* timelineSemaphoreSubmitInfo = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(pNext);
-                            submitData->signalSemaphoreValues.resize(timelineSemaphoreSubmitInfo->signalSemaphoreValueCount);
-                            for (uint32_t signalSemIdx = 0; signalSemIdx < timelineSemaphoreSubmitInfo->signalSemaphoreValueCount; signalSemIdx++) {
-                                submitData->signalSemaphoreValues[signalSemIdx] = timelineSemaphoreSubmitInfo->pSignalSemaphoreValues[signalSemIdx];
-                            }
-                            submitData->waitSemaphoreValues.resize(timelineSemaphoreSubmitInfo->waitSemaphoreValueCount);
-                            for (uint32_t waitSemIdx = 0; waitSemIdx < timelineSemaphoreSubmitInfo->waitSemaphoreValueCount; waitSemIdx++) {
-                                submitData->waitSemaphoreValues[waitSemIdx] = timelineSemaphoreSubmitInfo->pWaitSemaphoreValues[waitSemIdx];
-                            }
-                            break;
-                        }
-                        pNext = baseStructurePtr->pNext;
-                    }
-                    submitData->signalSemaphoreValues.resize(submitData->signalSemaphores.size(), 1);
-                    submitData->waitSemaphoreValues.resize(submitData->waitSemaphores.size(), 1);
+            const auto& submit = pSubmits[submitIdx];
+            std::vector<VkSemaphore> waitSemaphores(
+                    submit.pWaitSemaphores, submit.pWaitSemaphores + submit.waitSemaphoreCount);
+            std::vector<VkSemaphore> signalSemaphores(
+                    submit.pSignalSemaphores, submit.pSignalSemaphores + submit.signalSemaphoreCount);
+            std::vector<uint64_t> waitSemaphoreValues, signalSemaphoreValues;
+            auto* pNext = submit.pNext;
+            while (pNext) {
+                auto* baseStructurePtr = reinterpret_cast<const VkBaseInStructure*>(pNext);
+                if (baseStructurePtr->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    auto* timelineInfo = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(pNext);
+                    waitSemaphoreValues.assign(
+                            timelineInfo->pWaitSemaphoreValues,
+                            timelineInfo->pWaitSemaphoreValues + timelineInfo->waitSemaphoreValueCount);
+                    signalSemaphoreValues.assign(
+                            timelineInfo->pSignalSemaphoreValues,
+                            timelineInfo->pSignalSemaphoreValues + timelineInfo->signalSemaphoreValueCount);
+                    break;
                 }
+                pNext = baseStructurePtr->pNext;
+            }
+            // Values of binary semaphores in a batch with timeline semaphores are ignored and may be 0.
+            auto normalizeValues = [](std::vector<uint64_t>& values, size_t semaphoreCount) {
+                if (values.empty()) {
+                    return;
+                }
+                values.resize(semaphoreCount, 1);
+                for (auto& value : values) {
+                    value = std::max<uint64_t>(value, 1);
+                }
+            };
+            normalizeValues(waitSemaphoreValues, waitSemaphores.size());
+            normalizeValues(signalSemaphoreValues, signalSemaphores.size());
+            for (uint32_t cmdBufIdx = 0; cmdBufIdx < submit.commandBufferCount; cmdBufIdx++) {
+                onCommandBufferSubmitted(
+                        profiler, queue, fence, submit.pCommandBuffers[cmdBufIdx], timestamp,
+                        waitSemaphores, waitSemaphoreValues, signalSemaphores, signalSemaphoreValues);
             }
         }
     }
 
+    return res;
+}
+
+static void onQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    const auto& settings = deviceLayerSettings[getDispatchKey(queue)];
+    if (!settings.useProfiler) {
+        return;
+    }
+    auto* profiler = profilerMap[getDispatchKey(queue)];
+    auto timestamp = getTimeStamp();
+    for (uint32_t submitIdx = 0; submitIdx < submitCount; submitIdx++) {
+        const auto& submit = pSubmits[submitIdx];
+        // Values are ignored for binary semaphores and may be 0; normalize them to the value 1 used for binary semaphores.
+        std::vector<VkSemaphore> waitSemaphores(submit.waitSemaphoreInfoCount);
+        std::vector<uint64_t> waitSemaphoreValues(submit.waitSemaphoreInfoCount);
+        for (uint32_t semIdx = 0; semIdx < submit.waitSemaphoreInfoCount; semIdx++) {
+            waitSemaphores[semIdx] = submit.pWaitSemaphoreInfos[semIdx].semaphore;
+            waitSemaphoreValues[semIdx] = std::max<uint64_t>(submit.pWaitSemaphoreInfos[semIdx].value, 1);
+        }
+        std::vector<VkSemaphore> signalSemaphores(submit.signalSemaphoreInfoCount);
+        std::vector<uint64_t> signalSemaphoreValues(submit.signalSemaphoreInfoCount);
+        for (uint32_t semIdx = 0; semIdx < submit.signalSemaphoreInfoCount; semIdx++) {
+            signalSemaphores[semIdx] = submit.pSignalSemaphoreInfos[semIdx].semaphore;
+            signalSemaphoreValues[semIdx] = std::max<uint64_t>(submit.pSignalSemaphoreInfos[semIdx].value, 1);
+        }
+        for (uint32_t cmdBufIdx = 0; cmdBufIdx < submit.commandBufferInfoCount; cmdBufIdx++) {
+            onCommandBufferSubmitted(
+                    profiler, queue, fence, submit.pCommandBufferInfos[cmdBufIdx].commandBuffer, timestamp,
+                    waitSemaphores, waitSemaphoreValues, signalSemaphores, signalSemaphoreValues);
+        }
+    }
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueueSubmit2(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    scoped_lock l(globalMutex);
+
+    VkResult res = deviceDispatchTables[getDispatchKey(queue)].QueueSubmit2(queue, submitCount, pSubmits, fence);
+    if (res == VK_SUCCESS) {
+        onQueueSubmit2(queue, submitCount, pSubmits, fence);
+    }
+    return res;
+}
+
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueueSubmit2KHR(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    scoped_lock l(globalMutex);
+
+    VkResult res = deviceDispatchTables[getDispatchKey(queue)].QueueSubmit2KHR(queue, submitCount, pSubmits, fence);
+    if (res == VK_SUCCESS) {
+        onQueueSubmit2(queue, submitCount, pSubmits, fence);
+    }
     return res;
 }
 
@@ -1796,33 +2000,60 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueuePresentKHR(
 }
 
 
-static void onSemaphoreSignaled(void* dispatchKey, VkSemaphore semaphore, uint64_t semaphoreValue);
+static void onSemaphoreSignaled(
+        void* dispatchKey, VkSemaphore semaphore, uint64_t semaphoreValue, uint64_t submitIndexBound);
 
 static void onSubmitDataFinished(void* dispatchKey, MemStatsLayer_SubmitData* submitData, bool transitive) {
     auto* profiler = profilerMap[dispatchKey];
     submitData->readBack();
     if (transitive) {
+        // The signal operation waited on must have been submitted earlier; later signals may be reused binary semaphores.
         for (size_t waitSemIdx = 0; waitSemIdx < submitData->waitSemaphores.size(); waitSemIdx++) {
             onSemaphoreSignaled(
                     dispatchKey, submitData->waitSemaphores.at(waitSemIdx),
-                    submitData->waitSemaphoreValues.at(waitSemIdx));
+                    submitData->waitSemaphoreValues.at(waitSemIdx), submitData->submitIndex);
         }
     }
     submitData->reset();
     profiler->freeSubmitDataList.push_back(submitData);
 }
 
-static void onSemaphoreSignaled(void* dispatchKey, VkSemaphore semaphore, uint64_t semaphoreValue) {
+static void retireCommandBufferSubmitData(void* dispatchKey, VkCommandBuffer commandBuffer) {
+    auto* profiler = profilerMap[dispatchKey];
+    auto* submitData = profiler->findSubmitInFlight(commandBuffer);
+    if (!submitData) {
+        return;
+    }
+    profiler->submitsInFlight.remove(submitData);
+    if (submitData->submitted) {
+        // Resetting, freeing or beginning a pending command buffer is invalid, so the submission has completed.
+        onSubmitDataFinished(dispatchKey, submitData, false);
+        return;
+    }
+    if (submitData->submissionQueryAdder) {
+        submitData->submissionQueryAdder->isValid = false;
+        submitData->submissionQueryAdder.reset();
+    }
+    // The recorded vkCmdResetQueryPool was discarded, so the query state is unknown.
+    submitData->numDirtyQueries = submitData->maxNumQueries;
+    submitData->reset();
+    profiler->freeSubmitDataList.push_back(submitData);
+}
+
+/// Only submissions with a submit index below submitIndexBound are considered.
+static void onSemaphoreSignaled(
+        void* dispatchKey, VkSemaphore semaphore, uint64_t semaphoreValue, uint64_t submitIndexBound) {
     auto* profiler = profilerMap[dispatchKey];
     std::vector<MemStatsLayer_SubmitData*> finishedSubmitDataList;
     for (auto it = profiler->submitsInFlight.begin(); it != profiler->submitsInFlight.end(); ) {
         bool erasedIt = false;
         auto* submitData = *it;
         for (size_t signalSemIdx = 0; signalSemIdx < submitData->signalSemaphores.size(); signalSemIdx++) {
-            if (submitData->submitted && submitData->signalSemaphores.at(signalSemIdx) == semaphore
+            if (submitData->submitted && submitData->submitIndex < submitIndexBound
+                    && submitData->signalSemaphores.at(signalSemIdx) == semaphore
                     && submitData->signalSemaphoreValues.at(signalSemIdx) <= semaphoreValue) {
                 erasedIt = true;
-                profiler->submitsInFlight.erase(it++);
+                it = profiler->submitsInFlight.erase(it);
                 finishedSubmitDataList.push_back(submitData);
                 break;
             }
@@ -1838,31 +2069,116 @@ static void onSemaphoreSignaled(void* dispatchKey, VkSemaphore semaphore, uint64
 
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_WaitForFences(
         VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
+    if (profilerMap[getDispatchKey(device)]->currentFrameIndex == 200) {
+        std::cout << "HERE1" << std::endl;
+    }
     PFN_vkWaitForFences WaitForFences;
+    PFN_vkGetFenceStatus GetFenceStatus;
     {
         scoped_lock l(globalMutex);
         WaitForFences = deviceDispatchTables[getDispatchKey(device)].WaitForFences;
+        GetFenceStatus = deviceDispatchTables[getDispatchKey(device)].GetFenceStatus;
     }
 
+    auto timestampBeforeWait = getTimeStamp();
     VkResult res = WaitForFences(device, fenceCount, pFences, waitAll, timeout);
     if (res != VK_SUCCESS) {
         return res;
+    }
+    auto timestampAfterWait = getTimeStamp();
+
+    std::vector<VkFence> signaledFences;
+    if (waitAll || fenceCount == 1) {
+        signaledFences.assign(pFences, pFences + fenceCount);
+    } else {
+        for (uint32_t fenceIdx = 0; fenceIdx < fenceCount; fenceIdx++) {
+            if (GetFenceStatus(device, pFences[fenceIdx]) == VK_SUCCESS) {
+                signaledFences.push_back(pFences[fenceIdx]);
+            }
+        }
+    }
+
+    for (VkFence signaledFence : signaledFences) {
+        fprintf_wrapper(
+                MemStatsLayer_outFile, "wait_fence,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR "\n",
+                timestampBeforeWait, timestampAfterWait, reinterpret_cast<uintptr_t>(signaledFence));
     }
 
     scoped_lock l(globalMutex);
     void* dispatchKey = getDispatchKey(device);
     const auto& settings = deviceLayerSettings[dispatchKey];
     auto* profiler = profilerMap[dispatchKey];
-    if (settings.useProfiler && (waitAll || fenceCount == 1)) {
-        for (uint32_t fenceIdx = 0; fenceIdx < fenceCount; fenceIdx++) {
-            for (auto it = profiler->submitsInFlight.begin(); it != profiler->submitsInFlight.end(); ++it) {
+    if (settings.useProfiler) {
+        std::vector<MemStatsLayer_SubmitData*> finishedSubmitDataList;
+        for (VkFence signaledFence : signaledFences) {
+            for (auto it = profiler->submitsInFlight.begin(); it != profiler->submitsInFlight.end(); ) {
                 auto* submitData = *it;
-                if (submitData->submitted && submitData->fence == pFences[fenceIdx]) {
-                    profiler->submitsInFlight.erase(it);
-                    onSubmitDataFinished(dispatchKey, submitData, true);
-                    break;
+                if (submitData->submitted && submitData->fence == signaledFence) {
+                    it = profiler->submitsInFlight.erase(it);
+                    finishedSubmitDataList.push_back(submitData);
+                } else {
+                    ++it;
                 }
             }
+        }
+        for (auto* submitData : finishedSubmitDataList) {
+            onSubmitDataFinished(dispatchKey, submitData, true);
+        }
+    }
+
+    return res;
+}
+
+static VkResult waitSemaphoresImpl(
+        VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout, bool isKHR) {
+    if (profilerMap[getDispatchKey(device)]->currentFrameIndex == 200) {
+        std::cout << "HERE2" << std::endl;
+    }
+    PFN_vkWaitSemaphores WaitSemaphores;
+    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue;
+    {
+        scoped_lock l(globalMutex);
+        const auto& dispatchTable = deviceDispatchTables[getDispatchKey(device)];
+        WaitSemaphores = isKHR ? dispatchTable.WaitSemaphoresKHR : dispatchTable.WaitSemaphores;
+        GetSemaphoreCounterValue = isKHR ? dispatchTable.GetSemaphoreCounterValueKHR : dispatchTable.GetSemaphoreCounterValue;
+    }
+
+    auto timestampBeforeWait = getTimeStamp();
+    VkResult res = WaitSemaphores(device, pWaitInfo, timeout);
+    if (res != VK_SUCCESS) {
+        return res;
+    }
+    auto timestampAfterWait = getTimeStamp();
+
+    bool waitAny = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0 && pWaitInfo->semaphoreCount > 1;
+    std::vector<uint32_t> signaledSemIndices;
+    for (uint32_t semIdx = 0; semIdx < pWaitInfo->semaphoreCount; semIdx++) {
+        if (waitAny) {
+            uint64_t value = 0;
+            if (!GetSemaphoreCounterValue
+                    || GetSemaphoreCounterValue(device, pWaitInfo->pSemaphores[semIdx], &value) != VK_SUCCESS
+                    || value < pWaitInfo->pValues[semIdx]) {
+                continue;
+            }
+        }
+        signaledSemIndices.push_back(semIdx);
+    }
+
+    for (uint32_t semIdx : signaledSemIndices) {
+        fprintf_wrapper(
+                MemStatsLayer_outFile, "wait_semaphore,%" PRIu64 ",%" PRIu64 ",0x%" PRIxPTR ",%" PRIu64 "\n",
+                timestampBeforeWait, timestampAfterWait, reinterpret_cast<uintptr_t>(pWaitInfo->pSemaphores[semIdx]),
+                pWaitInfo->pValues[semIdx]);
+    }
+
+    scoped_lock l(globalMutex);
+    void* dispatchKey = getDispatchKey(device);
+    const auto& settings = deviceLayerSettings[dispatchKey];
+    if (settings.useProfiler) {
+        for (uint32_t semIdx : signaledSemIndices) {
+            onSemaphoreSignaled(
+                    dispatchKey, pWaitInfo->pSemaphores[semIdx], pWaitInfo->pValues[semIdx],
+                    std::numeric_limits<uint64_t>::max());
         }
     }
 
@@ -1871,36 +2187,26 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_WaitForFences(
 
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_WaitSemaphores(
         VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
-    PFN_vkWaitSemaphores WaitSemaphores;
-    {
-        scoped_lock l(globalMutex);
-        WaitSemaphores = deviceDispatchTables[getDispatchKey(device)].WaitSemaphores;
-    }
+    return waitSemaphoresImpl(device, pWaitInfo, timeout, false);
+}
 
-    VkResult res = WaitSemaphores(device, pWaitInfo, timeout);
-    if (res != VK_SUCCESS) {
-        return res;
-    }
-
-    scoped_lock l(globalMutex);
-    void* dispatchKey = getDispatchKey(device);
-    const auto& settings = deviceLayerSettings[dispatchKey];
-    if (settings.useProfiler) {
-        for (uint32_t semIdx = 0; semIdx < pWaitInfo->semaphoreCount; semIdx++) {
-            onSemaphoreSignaled(dispatchKey, pWaitInfo->pSemaphores[semIdx], pWaitInfo->pValues[semIdx]);
-        }
-    }
-
-    return res;
+VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_WaitSemaphoresKHR(
+        VkDevice device, const VkSemaphoreWaitInfoKHR* pWaitInfo, uint64_t timeout) {
+    return waitSemaphoresImpl(device, pWaitInfo, timeout, true);
 }
 
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_DeviceWaitIdle(VkDevice device) {
     scoped_lock l(globalMutex);
 
+    auto timestampBeforeWait = getTimeStamp();
     VkResult res = deviceDispatchTables[getDispatchKey(device)].DeviceWaitIdle(device);
     if (res != VK_SUCCESS) {
         return res;
     }
+    auto timestampAfterWait = getTimeStamp();
+
+    fprintf_wrapper(
+            MemStatsLayer_outFile, "wait_device_idle,%" PRIu64 ",%" PRIu64 "\n", timestampBeforeWait, timestampAfterWait);
 
     void* dispatchKey = getDispatchKey(device);
     const auto& settings = deviceLayerSettings[dispatchKey];
@@ -1913,8 +2219,7 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_DeviceWaitIdle(VkDe
             for (auto it = profiler->submitsInFlight.begin(); it != profiler->submitsInFlight.end(); ++it) {
                 auto* submitData = *it;
                 if (submitData->submitted && submitData->submitTimestamp <= timestamp) {
-                    auto itOld = it;
-                    profiler->submitsInFlight.erase(itOld);
+                    it = profiler->submitsInFlight.erase(it);
                     changed = true;
                     onSubmitDataFinished(dispatchKey, submitData, false);
                     break;
@@ -1929,10 +2234,15 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_DeviceWaitIdle(VkDe
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueueWaitIdle(VkQueue queue) {
     scoped_lock l(globalMutex);
 
+    auto timestampBeforeWait = getTimeStamp();
     VkResult res = deviceDispatchTables[getDispatchKey(queue)].QueueWaitIdle(queue);
     if (res != VK_SUCCESS) {
         return res;
     }
+    auto timestampAfterWait = getTimeStamp();
+
+    fprintf_wrapper(
+            MemStatsLayer_outFile, "wait_queue_idle,%" PRIu64 ",%" PRIu64 "\n", timestampBeforeWait, timestampAfterWait);
 
     void* dispatchKey = getDispatchKey(queue);
     const auto& settings = deviceLayerSettings[dispatchKey];
@@ -1945,8 +2255,7 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_QueueWaitIdle(VkQue
             for (auto it = profiler->submitsInFlight.begin(); it != profiler->submitsInFlight.end(); ++it) {
                 auto* submitData = *it;
                 if (submitData->submitted && submitData->submitTimestamp <= timestamp && submitData->queue == queue) {
-                    auto itOld = it;
-                    profiler->submitsInFlight.erase(itOld);
+                    it = profiler->submitsInFlight.erase(it);
                     changed = true;
                     onSubmitDataFinished(dispatchKey, submitData, false);
                     break;
@@ -2025,11 +2334,23 @@ VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MemStatsLayer_GetDevice
         GETPROCADDR_VK(CmdTraceRaysKHR);
         GETPROCADDR_VK(CmdTraceRaysIndirectKHR);
     }
+    GETPROCADDR_VK(AllocateCommandBuffers);
+    GETPROCADDR_VK(FreeCommandBuffers);
+    GETPROCADDR_VK(ResetCommandBuffer);
+    GETPROCADDR_VK(ResetCommandPool);
+    GETPROCADDR_VK(DestroyCommandPool);
     GETPROCADDR_VK(QueueSubmit);
+    if (settings.useQueueSubmit2) {
+        GETPROCADDR_VK(QueueSubmit2);
+    }
+    if (settings.useQueueSubmit2KHR) {
+        GETPROCADDR_VK(QueueSubmit2KHR);
+    }
     GETPROCADDR_VK(AcquireNextImageKHR);
     GETPROCADDR_VK(QueuePresentKHR);
     GETPROCADDR_VK(WaitForFences);
     GETPROCADDR_VK(WaitSemaphores);
+    GETPROCADDR_VK(WaitSemaphoresKHR);
     GETPROCADDR_VK(DeviceWaitIdle);
     GETPROCADDR_VK(QueueWaitIdle);
 
@@ -2095,11 +2416,19 @@ VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MemStatsLayer_GetInstan
     GETPROCADDR_VK(CmdDrawMeshTasksIndirectCountEXT);
     GETPROCADDR_VK(CmdTraceRaysKHR);
     GETPROCADDR_VK(CmdTraceRaysIndirectKHR);
+    GETPROCADDR_VK(AllocateCommandBuffers);
+    GETPROCADDR_VK(FreeCommandBuffers);
+    GETPROCADDR_VK(ResetCommandBuffer);
+    GETPROCADDR_VK(ResetCommandPool);
+    GETPROCADDR_VK(DestroyCommandPool);
     GETPROCADDR_VK(QueueSubmit);
+    GETPROCADDR_VK(QueueSubmit2);
+    GETPROCADDR_VK(QueueSubmit2KHR);
     GETPROCADDR_VK(AcquireNextImageKHR);
     GETPROCADDR_VK(QueuePresentKHR);
     GETPROCADDR_VK(WaitForFences);
     GETPROCADDR_VK(WaitSemaphores);
+    GETPROCADDR_VK(WaitSemaphoresKHR);
     GETPROCADDR_VK(DeviceWaitIdle);
     GETPROCADDR_VK(QueueWaitIdle);
 

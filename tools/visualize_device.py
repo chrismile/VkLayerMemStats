@@ -133,7 +133,8 @@ def main():
                     or entries[0] == 'draw_mesh_tasks_indirect' or entries[0] == 'draw_mesh_tasks_indirect_count' \
                     or entries[0] == 'trace_rays' or entries[0] == 'trace_rays_indirect':
                 command_index = int(entries[2])
-                pipeline_ptr = entries[3]
+                offset = 1 if file_format_version > 1 else 0  # Command buffer pointer was added in v2
+                pipeline_ptr = entries[offset + 3]
                 command_to_pipeline_ptr_dict[command_index] = pipeline_ptr
             elif entries[0] == 'create_pipeline':
                 pipeline_ptr = entries[2]

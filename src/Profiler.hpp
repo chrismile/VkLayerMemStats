@@ -31,6 +31,8 @@
 
 #include <vector>
 #include <list>
+#include <map>
+#include <unordered_set>
 #include <cmath>
 #include <cstdint>
 
@@ -94,13 +96,14 @@ struct MemStatsLayer_SubmitData {
 
     // Query pool data.
     bool submitted = false;
+    uint64_t submitIndex = 0; ///< Monotonic submission order (see MemStatsLayer_Profiler::nextSubmitIndex).
     VkQueryPool queryPool = VK_NULL_HANDLE;
     uint64_t* queryBuffer = nullptr;
     uint64_t globalFrameIndex = 0;
     uint64_t submitTimestamp = std::numeric_limits<uint64_t>::max();
     std::shared_ptr<MemStatsLayer_QueryAdder> submissionQueryAdder{};
     std::vector<MemStatsLayer_Query> queries;
-    const uint32_t maxNumQueries = 4096;
+    const uint32_t maxNumQueries = 8192;
     uint32_t numDirtyQueries = maxNumQueries;
 
     // Data added by vkQueueSubmit.
@@ -138,6 +141,8 @@ struct MemStatsLayer_Profiler {
     const uint32_t maxNumSubmitsInFlight = 16;
     std::list<MemStatsLayer_SubmitData*> submitsInFlight;
     std::vector<MemStatsLayer_SubmitData*> freeSubmitDataList; /// New submit data gets added by @see MemStatsLayer_QueryAdder.
+    uint64_t nextSubmitIndex = 0;
+    std::map<VkCommandPool, std::unordered_set<VkCommandBuffer>> commandPoolBuffers;
 };
 
 static std::map<void*, MemStatsLayer_Profiler*> profilerMap;
@@ -172,6 +177,7 @@ void MemStatsLayer_SubmitData::reset() {
     queue = VK_NULL_HANDLE;
     queries.clear();
     submitted = false;
+    submitIndex = 0;
     submitTimestamp = std::numeric_limits<uint64_t>::max();
 
     fence = VK_NULL_HANDLE;
@@ -286,7 +292,7 @@ MemStatsLayer_QueryAdder::MemStatsLayer_QueryAdder(
             submitData = frameDataNew;
         }
         auto numQueries = static_cast<uint32_t>(submitData->queries.size()) * 2;
-        if (numQueries <= submitData->maxNumQueries) {
+        if (numQueries + 2 <= submitData->maxNumQueries) {
             MemStatsLayer_Query query{};
             query.queryType = queryType;
             query.recordTimeStamp = getTimeStamp();
