@@ -2069,9 +2069,6 @@ static void onSemaphoreSignaled(
 
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_WaitForFences(
         VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
-    if (profilerMap[getDispatchKey(device)]->currentFrameIndex == 200) {
-        std::cout << "HERE1" << std::endl;
-    }
     PFN_vkWaitForFences WaitForFences;
     PFN_vkGetFenceStatus GetFenceStatus;
     {
@@ -2131,9 +2128,6 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_WaitForFences(
 
 static VkResult waitSemaphoresImpl(
         VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout, bool isKHR) {
-    if (profilerMap[getDispatchKey(device)]->currentFrameIndex == 200) {
-        std::cout << "HERE2" << std::endl;
-    }
     PFN_vkWaitSemaphores WaitSemaphores;
     PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue;
     {

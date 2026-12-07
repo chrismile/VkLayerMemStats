@@ -129,8 +129,8 @@ static bool memstats_load() {
             std::string libraryPath = path;
             if (!libraryPath.empty() && libraryPath.back() != '/') {
                 libraryPath += '/';
-                libraryPath += "libVkLayer_memstats.so";
             }
+            libraryPath += "libVkLayer_memstats.so";
             g_memstatsLibrary = dlopen(libraryPath.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (g_memstatsLibrary) {
                 break;
@@ -147,8 +147,8 @@ static bool memstats_load() {
             std::string libraryPath = path;
             if (!libraryPath.empty() && libraryPath.back() != '/' && libraryPath.back() != '\\') {
                 libraryPath += '/';
-                libraryPath += "VkLayer_memstats.dll";
             }
+            libraryPath += "VkLayer_memstats.dll";
             g_memstatsLibrary = LoadLibraryA(libraryPath.c_str());
             if (g_memstatsLibrary) {
                 break;
