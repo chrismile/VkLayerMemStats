@@ -77,7 +77,8 @@ struct MemStatsLayer_SubmitData {
             PFN_vkCmdResetQueryPool pCmdResetQueryPool,
             PFN_vkGetQueryPoolResults pGetQueryPoolResults,
             PFN_vkGetCalibratedTimestampsKHR pGetCalibratedTimestampsKHR,
-            float timestampPeriod);
+            float timestampPeriod,
+            uint32_t maxNumQueriesOverride);
     ~MemStatsLayer_SubmitData();
     // Resets to initial state to be reused for next command buffer submit.
     void reset();
@@ -103,7 +104,9 @@ struct MemStatsLayer_SubmitData {
     uint64_t submitTimestamp = std::numeric_limits<uint64_t>::max();
     std::shared_ptr<MemStatsLayer_QueryAdder> submissionQueryAdder{};
     std::vector<MemStatsLayer_Query> queries;
-    const uint32_t maxNumQueries = 8192;
+    /* I had 8192 in the past, but that was not enough for some Blender scenes like "Barbershop Interior."
+     * 32768 gives a headroom of 1.17x over the load frame and 3.7x over the steady state. */
+    uint32_t maxNumQueries = 32768;
     uint32_t numDirtyQueries = maxNumQueries;
 
     // Data added by vkQueueSubmit.
@@ -129,6 +132,7 @@ struct MemStatsLayer_Profiler {
     uint64_t commandIndex = 0;
     bool supportsQueries = false;
     float timestampPeriod = 1.0f;
+    uint32_t maxNumQueriesOverride = 0;
 
     MemStatsLayer_SubmitData* findSubmitInFlight(VkCommandBuffer commandBuffer) {
         for (auto& submitData : submitsInFlight) {
@@ -155,21 +159,30 @@ inline MemStatsLayer_SubmitData::MemStatsLayer_SubmitData(
         PFN_vkCmdResetQueryPool pCmdResetQueryPool,
         PFN_vkGetQueryPoolResults pGetQueryPoolResults,
         PFN_vkGetCalibratedTimestampsKHR pGetCalibratedTimestampsKHR,
-        float timestampPeriod)
+        float timestampPeriod,
+        uint32_t maxNumQueriesOverride)
         : device(device),
           pCreateQueryPool(pCreateQueryPool), pDestroyQueryPool(pDestroyQueryPool),
           pResetQueryPool(pResetQueryPool), pCmdResetQueryPool(pCmdResetQueryPool),
           pGetQueryPoolResults(pGetQueryPoolResults), pGetCalibratedTimestampsKHR(pGetCalibratedTimestampsKHR),
           timestampPeriod(timestampPeriod) {
+    if (maxNumQueriesOverride > 0) {
+        maxNumQueries = maxNumQueriesOverride;
+        numDirtyQueries = maxNumQueries;
+    }
+
     VkQueryPoolCreateInfo queryPoolCreateInfo = {};
     queryPoolCreateInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     queryPoolCreateInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
     queryPoolCreateInfo.queryCount = maxNumQueries;
-    pCreateQueryPool(device, &queryPoolCreateInfo, nullptr, &queryPool);
+    VkResult res = pCreateQueryPool(device, &queryPoolCreateInfo, nullptr, &queryPool);
+    if (res != VK_SUCCESS) {
+        std::cerr << "[VkLayer_memstats] vkCreateQueryPool failed for " << maxNumQueries << " queries." << std::endl;
+    }
     //pResetQueryPool(device, queryPool, 0, maxNumQueries); // needs hostQueryReset
 
     queryBuffer = new uint64_t[maxNumQueries];
-    queries.reserve(maxNumQueries);
+    queries.reserve(maxNumQueries / 2);
 }
 
 void MemStatsLayer_SubmitData::reset() {
@@ -280,7 +293,8 @@ MemStatsLayer_QueryAdder::MemStatsLayer_QueryAdder(
                         profiler->pResetQueryPool, profiler->pCmdResetQueryPool,
                         profiler->pGetQueryPoolResults,
                         profiler->pGetCalibratedTimestampsKHR,
-                        profiler->timestampPeriod);
+                        profiler->timestampPeriod,
+                        profiler->maxNumQueriesOverride);
                 profiler->freeSubmitDataList.push_back(submitData);
             }
             auto* frameDataNew = profiler->freeSubmitDataList.back();

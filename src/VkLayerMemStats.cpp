@@ -96,6 +96,7 @@ void* getDispatchKey(DispatchT inst) {
 /// Layer settings.
 struct MemStatsLayerSettingsInstance {
     bool useProfiler = false;
+    uint32_t maxNumQueries = 0;
 };
 struct MemStatsLayerSettingsDevice {
     bool useProfiler = false;
@@ -403,6 +404,14 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateInstance(
             settings.useProfiler = true;
         }
     }
+    const char *settingKeyMaxNumQueries = "max_num_queries";
+    if (vkuHasLayerSetting(layerSettingSet, settingKeyMaxNumQueries)) {
+        uint32_t maxNumQueries = 0;
+        vkuGetLayerSettingValue(layerSettingSet, settingKeyMaxNumQueries, maxNumQueries);
+        if (maxNumQueries > 0) {
+            settings.maxNumQueries = maxNumQueries;
+        }
+    }
     vkuDestroyLayerSettingSet(layerSettingSet, pAllocator);
 
     {
@@ -480,6 +489,7 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateDevice(
     //        VK_NULL_HANDLE, "vkGetPhysicalDeviceMemoryProperties");
     VkInstance instance{};
     bool useProfiler = false;
+    uint32_t maxNumQueries = 0;
     uint32_t deviceExtensionCount = 0;
     std::vector<VkExtensionProperties> extensionProperties;
     {
@@ -493,6 +503,7 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateDevice(
                     physicalDevice, nullptr, &deviceExtensionCount, extensionProperties.data());
         }
         useProfiler = instanceLayerSettings[getDispatchKey(physicalDevice)].useProfiler;
+        maxNumQueries = instanceLayerSettings[getDispatchKey(physicalDevice)].maxNumQueries;
     }
     auto pGetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)pGetInstanceProcAddr(
             instance, "vkGetPhysicalDeviceProperties");
@@ -719,6 +730,7 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateDevice(
         profiler->pGetCalibratedTimestampsKHR = pGetCalibratedTimestampsKHR;
         profiler->supportsQueries = useProfiler;
         profiler->timestampPeriod = deviceProperties.limits.timestampPeriod;
+        profiler->maxNumQueriesOverride = maxNumQueries;
         profilerMap[getDispatchKey(*pDevice)] = profiler;
         auto* shaderUtil = new MemStatsLayer_ShaderUtil;
         shaderUtilMap[getDispatchKey(*pDevice)] = shaderUtil;
@@ -960,7 +972,7 @@ VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL MemStatsLayer_CreateComputePipeli
                     pPipelines[pipelineIdx], VK_PIPELINE_BIND_POINT_COMPUTE, shaderStages, false);
             fprintf_wrapper(
                     MemStatsLayer_outFile, "create_pipeline,%" PRIu64 ",0x%" PRIxPTR ",%s,%s\n",
-                    timeStamp, reinterpret_cast<uintptr_t>(pPipelines[pipelineIdx]), "graphics", shaderStagesString.c_str());
+                    timeStamp, reinterpret_cast<uintptr_t>(pPipelines[pipelineIdx]), "compute", shaderStagesString.c_str());
 
         }
     }
